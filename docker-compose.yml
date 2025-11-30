@@ -1,0 +1,42 @@
+version: '3.9'
+
+services:
+
+  notes-db: 
+    image: postgres:13
+    environment: 
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password 
+      POSTGRES_DB: notesdb
+    volumes:
+      - db_data:/var/lib/postgresql/data 
+    ports:
+      - "5432:5432"
+
+  notes-api:
+    build: ./backend
+    ports:
+      - "5000:5000"
+    environment:
+      - DB_HOST=notes-db
+      - DB_NAME=notesdb
+      - DB_USER=postgres
+      - DB_PASSWORD=password
+    depends_on:
+      - notes-db
+
+  notes-frontend:
+    build: ./frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - notes-api
+
+
+volumes:
+  db_data: 
+
+
+  
+
+    

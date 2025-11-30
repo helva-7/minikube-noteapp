@@ -1,0 +1,167 @@
+---
+- name: "NotesApp Full Deployment"
+  hosts: localhost
+  connection: local
+  become: yes  # Run as root for installations
+  vars:
+    # We will grab the real user to run non-root commands (like minikube start)
+    real_user: "{{ lookup('env', 'USER') }}"
+    project_dir: "{{ lookup('env', 'PWD') }}"
+
+  tasks:
+    # ---------------------------------------------------------
+    # PHASE 1: INSTALLATION OF TOOLS
+    # ---------------------------------------------------------
+    - name: "1. Update apt cache and install basic dependencies"
+      apt:
+        update_cache: yes
+        name: 
+          - curl
+          - wget
+          - apt-transport-https
+          - virtualbox  # Fallback driver if docker fails
+          - conntrack   # Required for Minikube network
+        state: present
+
+    - name: "2. Install Docker"
+      shell: |
+        curl -fsSL https://get.docker.com -o get-docker.sh
+        sh get-docker.sh
+      args:
+        creates: /usr/bin/docker
+
+    - name: "3. Add current user to docker group"
+      user:
+        name: "{{ real_user }}"
+        groups: docker
+        append: yes
+
+    - name: "4. Install Kubectl"
+      get_url:
+        url: "https://dl.k8s.io/release/v1.28.0/bin/linux/amd64/kubectl"
+        dest: /usr/local/bin/kubectl
+        mode: '0755'
+
+    - name: "5. Install Minikube"
+      get_url:
+        url: "https://storage.googleapis.com/minikube/releases/latest/minikube-linux-amd64"
+        dest: /usr/local/bin/minikube
+        mode: '0755'
+
+    - name: "6. Install Terraform"
+      shell: |
+        wget -O- https://apt.releases.hashicorp.com/gpg | gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+        echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/hashicorp.list
+        apt update && apt install terraform -y
+      args:
+        creates: /usr/bin/terraform
+
+    # ---------------------------------------------------------
+    # PHASE 2: CLUSTER STARTUP
+    # ---------------------------------------------------------
+    - name: "7. Start Minikube (as regular user)"
+      become: yes
+      become_user: "{{ real_user }}"
+      shell: |
+        minikube start --driver=docker --force
+      register: minikube_start
+      ignore_errors: yes
+
+    - name: "8. Enable Kubernetes Addons"
+      become: yes
+      become_user: "{{ real_user }}"
+      shell: |
+        minikube addons enable ingress
+
+    - name: "8a. Install MetalLB (Official Manifest)"
+      become: yes
+      become_user: "{{ real_user }}"
+      shell: |
+        kubectl apply -f https://raw.githubusercontent.com/metallb/metallb/v0.13.12/config/manifests/metallb-native.yaml
+      args:
+        # This prevents it from running every time if already installed
+        creates: /tmp/metallb_installed
+      
+    - name: "8b. Wait for MetalLB Controller to be running"
+      become: yes
+      become_user: "{{ real_user }}"
+      # We wait for the DEPLOYMENT instead of the POD 
+      shell: kubectl wait --namespace metallb-system --for=condition=available deployment/controller --timeout=120s
+
+    - name: "8c. Wait for CRDs (IPAddressPool) to be created"
+      become: yes
+      become_user: "{{ real_user }}"
+      shell: kubectl get crd ipaddresspools.metallb.io
+      register: result
+      until: result.rc == 0
+      retries: 30
+      delay: 10 
+
+    # ---------------------------------------------------------
+    # PHASE 3: METALLB CONFIGURATION 
+    # ---------------------------------------------------------
+    - name: "9. Get Minikube IP"
+      become: yes
+      become_user: "{{ real_user }}"
+      shell: minikube ip
+      register: minikube_ip_result
+
+    - name: "10. Calculate MetalLB IP Range (IP.100 to IP.110)"
+      set_fact:
+        # If IP is 192.168.49.2, we want 192.168.49.100-192.168.49.110
+        metallb_range: "{{ minikube_ip_result.stdout | regex_replace('\\.[0-9]+$', '.100') }}-{{ minikube_ip_result.stdout | regex_replace('\\.[0-9]+$', '.110') }}"
+        ingress_domain: "notes.{{ minikube_ip_result.stdout }}.nip.io"
+
+    - name: "10.5. Wait for MetalLB Webhook Service to stabilize"
+      pause:
+        seconds: 30
+
+    - name: "11. Apply MetalLB Configuration (CRDs)"
+      become: yes
+      become_user: "{{ real_user }}"
+      shell: |
+        cat <<EOF | kubectl apply -f -
+        apiVersion: metallb.io/v1beta1
+        kind: IPAddressPool
+        metadata:
+          name: first-pool
+          namespace: metallb-system
+        spec:
+          addresses:
+          - {{ metallb_range }}
+        ---
+        apiVersion: metallb.io/v1beta1
+        kind: L2Advertisement
+        metadata:
+          name: example
+          namespace: metallb-system
+        EOF
+
+    # ---------------------------------------------------------
+    # PHASE 4: TERRAFORM DEPLOYMENT
+    # ---------------------------------------------------------
+    - name: "12. Terraform Init"
+      become: yes
+      become_user: "{{ real_user }}"
+      command: terraform init
+      args:
+        chdir: "{{ project_dir }}/terraform"
+
+    - name: "13. Terraform Apply (Deploy App)"
+      become: yes
+      become_user: "{{ real_user }}"
+      command: terraform apply -auto-approve -var="ingress_host={{ ingress_domain }}"
+      args:
+        chdir: "{{ project_dir }}/terraform"
+
+    # ---------------------------------------------------------
+    # FINAL SUCCESS MESSAGE
+    # ---------------------------------------------------------
+    - name: "🎉 DEPLOYMENT COMPLETE 🎉"
+      debug:
+        msg: 
+          - "---------------------------------------------------------"
+          - "Application Deployed Successfully!"
+          - "Access your Notes App here:"
+          - "http://{{ ingress_domain }}"
+          - "---------------------------------------------------------"
